@@ -48,7 +48,9 @@ function formatDate(iso) {
 async function loadAndRender() {
   library = await window.api.getLibrary();
   renderSidebar();
+  refreshNavActive();
   renderGrid();
+  document.getElementById("libraryCount").textContent = `${library.scripts.length} в библиотеке`;
   if (selectedId) {
     const s = library.scripts.find((x) => x.id === selectedId);
     if (s) renderDetails(s); else closeDetails();
@@ -294,7 +296,8 @@ document.getElementById('btnSaveRepo').addEventListener('click', async () => {
   const url = document.getElementById('fRepoUrl').value.trim();
   if (!url) { alert('Укажи URL репозитория.'); return; }
   document.getElementById('modalRepo').hidden = true;
-  await window.api.addRepo(url);
+  const result = await window.api.addRepo(url);
+  if (result.error) alert(result.error);
 });
 
 // ---- Run with args modal ----
@@ -311,7 +314,7 @@ document.getElementById('btnCancelRunArgs').addEventListener('click', () => {
 document.getElementById('btnConfirmRunArgs').addEventListener('click', () => {
   const args = document.getElementById('fRunArgs').value.trim();
   document.getElementById('modalRunArgs').hidden = true;
-  window.api.runScript(runArgsTargetId, args);
+  window.api.runScript(runArgsTargetId, args).then((result) => { if (result.error) alert(result.error); });
 });
 
 // ---- Scan modal ----
@@ -381,6 +384,7 @@ window.api.onRunStarted(({ runId, name }) => {
 });
 
 window.api.onRunOutput(({ runId, stream, data }) => {
+  if (runId !== activeRunId) return;
   const span = document.createElement('span');
   if (stream === 'stderr') span.className = 'err';
   span.textContent = data;
@@ -389,6 +393,7 @@ window.api.onRunOutput(({ runId, stream, data }) => {
 });
 
 window.api.onRunExit(({ runId, code }) => {
+  if (runId !== activeRunId) { loadAndRender(); return; }
   const span = document.createElement('span');
   span.className = code === 0 ? '' : 'err';
   span.textContent = `\n[Завершено, код выхода: ${code}]\n`;
@@ -406,3 +411,5 @@ document.getElementById('btnCloseLog').addEventListener('click', () => {
 });
 
 loadAndRender();
+
+window.addEventListener("unhandledrejection", (event) => { event.preventDefault(); alert(event.reason?.message || String(event.reason)); });

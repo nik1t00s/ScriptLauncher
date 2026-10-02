@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
+const { parseArgs, validateRepoUrl } = require('./runtime');
 
 const userDataDir = () => app.getPath('userData');
 const libraryPath = () => path.join(userDataDir(), 'library.json');
@@ -46,25 +47,19 @@ function loadLibrary() {
     if (!Array.isArray(data.repos)) data.repos = [];
     return data;
   } catch (e) {
-    return { scripts: [], repos: [] };
+    throw new Error(`Не удалось прочитать библиотеку. Файл сохранён: ${libraryPath()}. ${e.message}`);
   }
 }
 
 function saveLibrary(data) {
   ensureDirs();
-  fs.writeFileSync(libraryPath(), JSON.stringify(data, null, 2));
-}
-
-// Naive shell-like argument splitter: respects "quoted" and 'quoted' segments.
-function parseArgs(str) {
-  if (!str) return [];
-  const args = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(str)) !== null) {
-    args.push(m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3]);
+  const temp = `${libraryPath()}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(data, null, 2), 'utf-8');
+    fs.renameSync(temp, libraryPath());
+  } finally {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp);
   }
-  return args;
 }
 
 function buildCommand(entry, extraArgs) {
@@ -153,17 +148,20 @@ function registerIpc(mainWindow) {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('script:run', (_evt, id, extraArgsStr) => {
+  ipcMain.handle('script:run', async (_evt, id, extraArgsStr) => {
     const lib = loadLibrary();
     const entry = lib.scripts.find((s) => s.id === id);
     if (!entry) return { error: 'Скрипт не найден' };
 
-    const extraArgs = parseArgs(extraArgsStr);
-    const built = buildCommand(entry, extraArgs);
+    if (!fs.existsSync(entry.path)) return { error: `Файл не найден: ${entry.path}` };
+    let built;
+    try { built = buildCommand(entry, parseArgs(extraArgsStr)); }
+    catch (e) { return { error: e.message }; }
 
     if (!built) {
       // Unknown type: just open with default OS association.
-      shell.openPath(entry.path);
+      const error = await shell.openPath(entry.path);
+      if (error) return { error };
       entry.lastRunAt = new Date().toISOString();
       saveLibrary(lib);
       return { runId: null, opened: true };
@@ -201,10 +199,10 @@ function registerIpc(mainWindow) {
 
   ipcMain.handle('run:stop', (_evt, runId) => {
     const child = activeRuns.get(runId);
-    if (!child) return false;
+    if (!child || !child.pid) return false;
     try {
       if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F']);
+        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', (err) => send('run:output', { runId, stream: 'stderr', data: `Остановка: ${err.message}\n` }));
       } else {
         child.kill('SIGTERM');
       }
@@ -222,6 +220,7 @@ function registerIpc(mainWindow) {
   }
 
   ipcMain.handle('repo:add', (_evt, url) => {
+    try { url = validateRepoUrl(url); } catch (e) { return { error: e.message }; }
     ensureDirs();
     const lib = loadLibrary();
     const id = crypto.randomUUID();
@@ -229,6 +228,7 @@ function registerIpc(mainWindow) {
     const runId = crypto.randomUUID();
 
     const child = spawn('git', ['clone', '--depth', '1', url, localPath], { windowsHide: true });
+    child.on('error', (err) => send('run:output', { runId, stream: 'stderr', data: `Git: ${err.message}\n` }));
     activeRuns.set(runId, child);
     send('run:started', { runId, scriptId: null, name: `git clone ${url}` });
     child.stdout && child.stdout.on('data', (d) => send('run:output', { runId, stream: 'stdout', data: d.toString() }));
@@ -259,6 +259,7 @@ function registerIpc(mainWindow) {
 
     const runId = crypto.randomUUID();
     const child = spawn('git', ['-C', repo.localPath, 'pull'], { windowsHide: true });
+    child.on('error', (err) => send('run:output', { runId, stream: 'stderr', data: `Git: ${err.message}\n` }));
     activeRuns.set(runId, child);
     send('run:started', { runId, scriptId: null, name: `git pull (${repo.name})` });
     child.stdout && child.stdout.on('data', (d) => send('run:output', { runId, stream: 'stdout', data: d.toString() }));
@@ -275,11 +276,16 @@ function registerIpc(mainWindow) {
     const lib = loadLibrary();
     const repo = lib.repos.find((r) => r.id === repoId);
     if (!repo) return false;
+    if (deleteFiles && fs.existsSync(repo.localPath)) {
+      const base = fs.realpathSync(reposDir());
+      const target = fs.realpathSync(repo.localPath);
+      if (path.dirname(target) !== base) throw new Error('Удаление разрешено только внутри папки репозиториев приложения.');
+    }
     lib.repos = lib.repos.filter((r) => r.id !== repoId);
     lib.scripts = lib.scripts.filter((s) => s.repoId !== repoId);
     saveLibrary(lib);
     if (deleteFiles && repo.localPath && fs.existsSync(repo.localPath)) {
-      fs.rm(repo.localPath, { recursive: true, force: true }, () => {});
+      fs.rmSync(repo.localPath, { recursive: true, force: true });
     }
     return true;
   });
@@ -336,6 +342,7 @@ function registerIpc(mainWindow) {
     const now = new Date().toISOString();
     const added = [];
     for (const f of files) {
+      if (lib.scripts.some((s) => path.resolve(s.path).toLowerCase() === path.resolve(f.fullPath).toLowerCase())) continue;
       const entry = {
         id: crypto.randomUUID(),
         name: path.basename(f.fullPath),
@@ -373,6 +380,7 @@ function createWindow() {
   });
   win.setMenuBarVisibility(false);
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  for (const channel of ['library:get','script:add','script:update','script:remove','dialog:pickFile','script:run','run:stop','repo:add','repo:update','repo:remove','repo:scan','shell:showInFolder','repo:addScanned']) ipcMain.removeHandler(channel);
   registerIpc(win);
 }
 

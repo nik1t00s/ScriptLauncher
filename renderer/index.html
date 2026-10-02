@@ -3,12 +3,14 @@
 <head>
 <meta charset="UTF-8" />
 <title>ScriptLauncher</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app">
     <aside class="sidebar">
-      <div class="brand">🚀 ScriptLauncher</div>
+      <div class="brand"><span class="brand-mark">↗</span><span>ScriptLauncher<small>ЛИЧНОЕ ПРОСТРАНСТВО</small></span></div>
 
       <button class="btn primary" id="btnAddScript">+ Добавить скрипт</button>
       <button class="btn" id="btnAddRepo">+ Добавить GitHub-репозиторий</button>
@@ -29,13 +31,14 @@
     </aside>
 
     <main class="content">
+      <header class="library-hero"><div><p class="eyebrow">ВАШИ ИНСТРУМЕНТЫ · В ОДНОМ МЕСТЕ</p><h1>Всё готово к запуску.</h1><p>Любимые скрипты, удобная библиотека и результаты под рукой.</p></div><span class="library-count" id="libraryCount">0 скриптов</span></header>
       <div class="topbar">
         <input type="text" id="search" placeholder="Поиск по скриптам..." />
       </div>
 
       <div class="grid" id="grid"></div>
       <div class="empty-state" id="emptyState" hidden>
-        Пока нет скриптов. Нажми «+ Добавить скрипт» или подтяни репозиторий с GitHub.
+        <strong>Начнём с первого инструмента</strong>Добавьте скрипт с компьютера или подключите репозиторий GitHub.
       </div>
     </main>
 
