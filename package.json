@@ -1,35 +1,58 @@
 {
   "name": "script-launcher",
-  "version": "1.0.0",
-  "description": "Локальный лаунчер для запуска скриптов (Python/Node/PowerShell/Batch/exe) с библиотекой в стиле Steam и подтягиванием скриптов из GitHub-репозиториев.",
+  "version": "1.2.0",
+  "description": "Локальная библиотека скриптов: React, TypeScript и Electron.",
   "main": "main.js",
   "author": "nik1t00s",
   "license": "MIT",
   "scripts": {
-    "start": "electron .",
-    "dist": "electron-builder",
-    "test": "node --test tests/*.test.js"
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --dir --win && node scripts/clean.cjs --after-build",
+    "test": "node --test tests/*.test.js",
+    "dev": "vite --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && vite build",
+    "test:ui": "playwright test",
+    "clean": "node scripts/clean.cjs"
   },
   "devDependencies": {
-    "electron": "^32.0.0",
-    "electron-builder": "^25.0.0"
+    "@playwright/test": "1.64.0",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "electron": "44.7.1",
+    "electron-builder": "26.15.3",
+    "prettier": "3.9.10",
+    "typescript": "7.0.2",
+    "vite": "8.3.4"
   },
   "build": {
     "appId": "com.nik1t00s.scriptlauncher",
     "productName": "ScriptLauncher",
     "directories": {
-      "output": "dist"
+      "output": "dist-react"
     },
     "files": [
       "main.js",
       "preload.js",
-      "renderer/**/*",
-      "runtime.js"
+      "runtime.js",
+      "library.js",
+      "process-manager.js",
+      "renderer-react/**/*",
+      "assets/**/*",
+      "git-tools.js"
     ],
     "win": {
       "target": [
         "portable"
-      ]
+      ],
+      "icon": "assets/icon.ico",
+      "signExecutable": false
     }
+  },
+  "dependencies": {
+    "lucide-react": "1.56.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
   }
 }

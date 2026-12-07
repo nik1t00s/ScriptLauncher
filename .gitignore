@@ -11,9 +11,7 @@ venv/
 logs/
 output/
 outputs/
-dist/
 build/
-node_modules/
 *.log
 *.db
 *.sqlite*
@@ -24,3 +22,14 @@ backups/
 .pytest_cache/
 .ruff_cache/
 .DS_Store
+
+renderer-react/
+
+test-results/
+
+playwright-report/
+
+dist-react/
+/ScriptLauncher.lnk
+
+/dist-scripttools/

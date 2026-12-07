@@ -1,397 +1,511 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
-const path = require('path');
-const fs = require('fs');
-const { spawn } = require('child_process');
-const crypto = require('crypto');
-const { parseArgs, validateRepoUrl } = require('./runtime');
+"use strict";
+const { app, BrowserWindow, ipcMain, dialog, shell } = require("electron");
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { pathToFileURL } = require("node:url");
+const { parseArgs, validateRepoUrl } = require("./runtime");
+const { LibraryStore, detectType, scriptFields, TYPES } = require("./library");
+const { ProcessManager } = require("./process-manager");
+const { GitWorkspace } = require("./git-tools");
 
-const userDataDir = () => app.getPath('userData');
-const libraryPath = () => path.join(userDataDir(), 'library.json');
-const reposDir = () => path.join(userDataDir(), 'repos');
+// Test instances use a separate profile. The normal profile path remains unchanged.
+const profile = process.argv.find((arg) => arg.startsWith("--profile-dir="));
+if (profile)
+  app.setPath("userData", path.resolve(profile.slice("--profile-dir=".length)));
+const rendererFile = path.join(__dirname, "renderer-react", "index.html");
+let store;
+let gitWorkspace;
+const initialTools = process.argv.includes("--section=git-tools");
+const ownsInstance = app.requestSingleInstanceLock();
+if (!ownsInstance) app.quit();
+let mainWindow;
+const manager = new ProcessManager((channel, payload) => {
+  if (mainWindow && !mainWindow.isDestroyed())
+    mainWindow.webContents.send(channel, payload);
+});
+const reposDirectory = () => path.join(app.getPath("userData"), "repos");
 
-const EXT_TYPE = {
-  '.py': 'python',
-  '.pyw': 'python',
-  '.js': 'node',
-  '.mjs': 'node',
-  '.cjs': 'node',
-  '.ps1': 'powershell',
-  '.bat': 'batch',
-  '.cmd': 'batch',
-  '.exe': 'exe',
-};
-
-const SCAN_EXTENSIONS = new Set(Object.keys(EXT_TYPE));
-const SCAN_IGNORE_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build']);
-
-function detectType(filePath) {
-  return EXT_TYPE[path.extname(filePath).toLowerCase()] || 'unknown';
-}
-
-function ensureDirs() {
-  fs.mkdirSync(userDataDir(), { recursive: true });
-  fs.mkdirSync(reposDir(), { recursive: true });
-}
-
-function loadLibrary() {
-  ensureDirs();
-  if (!fs.existsSync(libraryPath())) {
-    const initial = { scripts: [], repos: [] };
-    fs.writeFileSync(libraryPath(), JSON.stringify(initial, null, 2));
-    return initial;
-  }
-  try {
-    const raw = fs.readFileSync(libraryPath(), 'utf-8');
-    const data = JSON.parse(raw);
-    if (!Array.isArray(data.scripts)) data.scripts = [];
-    if (!Array.isArray(data.repos)) data.repos = [];
-    return data;
-  } catch (e) {
-    throw new Error(`Не удалось прочитать библиотеку. Файл сохранён: ${libraryPath()}. ${e.message}`);
-  }
-}
-
-function saveLibrary(data) {
-  ensureDirs();
-  const temp = `${libraryPath()}.${crypto.randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(temp, JSON.stringify(data, null, 2), 'utf-8');
-    fs.renameSync(temp, libraryPath());
-  } finally {
-    if (fs.existsSync(temp)) fs.unlinkSync(temp);
-  }
-}
-
-function buildCommand(entry, extraArgs) {
-  const type = entry.type || detectType(entry.path);
-  const baseArgs = parseArgs(entry.args);
-  const args = [...baseArgs, ...(extraArgs || [])];
-  const cwd = entry.cwd && entry.cwd.trim() ? entry.cwd : path.dirname(entry.path);
-
-  switch (type) {
-    case 'python':
-      return { cmd: entry.interpreter || 'python', args: [entry.path, ...args], cwd, shell: false };
-    case 'node':
-      return { cmd: entry.interpreter || 'node', args: [entry.path, ...args], cwd, shell: false };
-    case 'powershell':
+function buildCommand(entry, extra) {
+  const args = [...parseArgs(entry.args), ...parseArgs(extra)];
+  const cwd = entry.cwd?.trim() || path.dirname(entry.path);
+  switch (entry.type || detectType(entry.path)) {
+    case "python":
       return {
-        cmd: entry.interpreter || 'powershell.exe',
-        args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', entry.path, ...args],
+        command: entry.interpreter || "python",
+        args: [entry.path, ...args],
         cwd,
         shell: false,
       };
-    case 'batch':
-      return { cmd: entry.path, args, cwd, shell: true };
-    case 'exe':
-      return { cmd: entry.path, args, cwd, shell: false };
+    case "node":
+      return {
+        command: entry.interpreter || "node",
+        args: [entry.path, ...args],
+        cwd,
+        shell: false,
+      };
+    case "powershell":
+      return {
+        command: entry.interpreter || "powershell.exe",
+        args: [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          entry.path,
+          ...args,
+        ],
+        cwd,
+        shell: false,
+      };
+    case "batch":
+      return { command: entry.path, args, cwd, shell: true };
+    case "exe":
+      return { command: entry.path, args, cwd, shell: false };
     default:
-      return null; // unknown type -> caller falls back to shell.openPath
+      return null;
   }
 }
-
-const activeRuns = new Map(); // runId -> ChildProcess
-
-function registerIpc(mainWindow) {
-  const send = (channel, payload) => {
-    if (!mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
-  };
-
-  ipcMain.handle('library:get', () => loadLibrary());
-
-  ipcMain.handle('script:add', (_evt, entry) => {
-    const lib = loadLibrary();
-    const now = new Date().toISOString();
-    const newEntry = {
+function scanFiles(repo) {
+  const files = [];
+  const ignored = new Set([
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+  ]);
+  function walk(directory, depth) {
+    if (depth > 6 || files.length >= 500) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (files.length >= 500) break;
+      const fullPath = path.join(directory, entry.name);
+      if (entry.isDirectory() && !ignored.has(entry.name))
+        walk(fullPath, depth + 1);
+      else if (entry.isFile() && TYPES[path.extname(entry.name).toLowerCase()])
+        files.push({
+          relPath: path.relative(repo.localPath, fullPath),
+          fullPath,
+          type: detectType(fullPath),
+        });
+    }
+  }
+  walk(repo.localPath, 0);
+  return files;
+}
+function handle(channel, callback) {
+  ipcMain.removeHandler(channel);
+  ipcMain.handle(channel, (event, ...args) => {
+    if (
+      event.sender !== mainWindow?.webContents ||
+      event.senderFrame?.url !== pathToFileURL(rendererFile).href
+    )
+      throw new Error("Недопустимый источник команды");
+    return callback(...args);
+  });
+}
+function registerIpc() {
+  handle("library:get", () => store.read());
+  handle("run:list", () => manager.snapshot());
+  handle("script:add", (input) => {
+    const fields = scriptFields(input);
+    const library = store.read();
+    const entry = {
       id: crypto.randomUUID(),
-      name: entry.name || path.basename(entry.path),
-      path: entry.path,
-      type: entry.type || detectType(entry.path),
-      args: entry.args || '',
-      interpreter: entry.interpreter || '',
-      cwd: entry.cwd || '',
-      category: entry.category || 'Без категории',
-      favorite: false,
-      repoId: entry.repoId || null,
-      createdAt: now,
+      name: fields.name || path.basename(fields.path),
+      path: fields.path,
+      type: fields.type || detectType(fields.path),
+      args: fields.args || "",
+      interpreter: fields.interpreter || "",
+      cwd: fields.cwd || "",
+      category: fields.category || "Без категории",
+      description: fields.description || "",
+      favorite: fields.favorite || false,
+      repoId: null,
+      createdAt: new Date().toISOString(),
       lastRunAt: null,
     };
-    lib.scripts.push(newEntry);
-    saveLibrary(lib);
-    return newEntry;
+    library.scripts.push(entry);
+    store.write(library);
+    return entry;
   });
-
-  ipcMain.handle('script:update', (_evt, id, patch) => {
-    const lib = loadLibrary();
-    const idx = lib.scripts.findIndex((s) => s.id === id);
-    if (idx === -1) return null;
-    lib.scripts[idx] = { ...lib.scripts[idx], ...patch };
-    saveLibrary(lib);
-    return lib.scripts[idx];
+  handle("script:update", (id, input) => {
+    const fields = scriptFields(input, true);
+    const library = store.read();
+    const index = library.scripts.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+    library.scripts[index] = { ...library.scripts[index], ...fields };
+    store.write(library);
+    return library.scripts[index];
   });
-
-  ipcMain.handle('script:remove', (_evt, id) => {
-    const lib = loadLibrary();
-    lib.scripts = lib.scripts.filter((s) => s.id !== id);
-    saveLibrary(lib);
+  handle("script:remove", (id) => {
+    const library = store.read();
+    library.scripts = library.scripts.filter((item) => item.id !== id);
+    store.write(library);
     return true;
   });
-
-  ipcMain.handle('dialog:pickFile', async () => {
-    const res = await dialog.showOpenDialog(mainWindow, {
-      properties: ['openFile'],
+  handle("dialog:pickFile", async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ["openFile"],
       filters: [
-        { name: 'Скрипты и программы', extensions: ['py', 'pyw', 'js', 'mjs', 'cjs', 'ps1', 'bat', 'cmd', 'exe'] },
-        { name: 'Все файлы', extensions: ['*'] },
+        {
+          name: "Скрипты и приложения",
+          extensions: [
+            "py",
+            "pyw",
+            "js",
+            "mjs",
+            "cjs",
+            "ps1",
+            "bat",
+            "cmd",
+            "exe",
+          ],
+        },
+        { name: "Все файлы", extensions: ["*"] },
       ],
     });
-    if (res.canceled || res.filePaths.length === 0) return null;
-    return res.filePaths[0];
+    return result.canceled ? null : result.filePaths[0] || null;
   });
-
-  ipcMain.handle('script:run', async (_evt, id, extraArgsStr) => {
-    const lib = loadLibrary();
-    const entry = lib.scripts.find((s) => s.id === id);
-    if (!entry) return { error: 'Скрипт не найден' };
-
-    if (!fs.existsSync(entry.path)) return { error: `Файл не найден: ${entry.path}` };
-    let built;
-    try { built = buildCommand(entry, parseArgs(extraArgsStr)); }
-    catch (e) { return { error: e.message }; }
-
-    if (!built) {
-      // Unknown type: just open with default OS association.
-      const error = await shell.openPath(entry.path);
-      if (error) return { error };
+  handle("script:run", async (id, extra) => {
+    const library = store.read();
+    const entry = library.scripts.find((item) => item.id === id);
+    if (!entry) return { error: "Скрипт не найден" };
+    if (
+      manager
+        .snapshot()
+        .some(
+          (run) =>
+            run.scriptId === id && ["running", "stopping"].includes(run.status),
+        )
+    )
+      return { error: "Этот скрипт уже выполняется" };
+    if (!fs.existsSync(entry.path) || !fs.statSync(entry.path).isFile())
+      return { error: `Файл не найден: ${entry.path}` };
+    try {
+      const built = buildCommand(entry, extra);
+      if (!built) {
+        const error = await shell.openPath(entry.path);
+        if (error) return { error };
+        entry.lastRunAt = new Date().toISOString();
+        store.write(library);
+        return { runId: null, opened: true };
+      }
+      if (!fs.existsSync(built.cwd) || !fs.statSync(built.cwd).isDirectory())
+        return { error: `Рабочая папка не найдена: ${built.cwd}` };
+      // Persist first, so a failed save cannot launch an unreported process.
       entry.lastRunAt = new Date().toISOString();
-      saveLibrary(lib);
-      return { runId: null, opened: true };
+      store.write(library);
+      return manager.start(
+        built.command,
+        built.args,
+        { cwd: built.cwd, shell: built.shell },
+        { name: entry.name, scriptId: id, repoId: entry.repoId },
+      );
+    } catch (error) {
+      return { error: error.message };
     }
-
-    if (!fs.existsSync(built.cwd)) {
-      return { error: `Рабочая папка не найдена: ${built.cwd}` };
-    }
-
-    const runId = crypto.randomUUID();
-    let child;
-    try {
-      child = spawn(built.cmd, built.args, { cwd: built.cwd, shell: built.shell, windowsHide: true });
-    } catch (e) {
-      return { error: String(e.message || e) };
-    }
-
-    activeRuns.set(runId, child);
-    entry.lastRunAt = new Date().toISOString();
-    saveLibrary(lib);
-
-    send('run:started', { runId, scriptId: id, name: entry.name });
-    child.stdout && child.stdout.on('data', (d) => send('run:output', { runId, stream: 'stdout', data: d.toString() }));
-    child.stderr && child.stderr.on('data', (d) => send('run:output', { runId, stream: 'stderr', data: d.toString() }));
-    child.on('error', (err) => {
-      send('run:output', { runId, stream: 'stderr', data: `\n[Ошибка запуска] ${err.message}\n` });
-    });
-    child.on('close', (code) => {
-      activeRuns.delete(runId);
-      send('run:exit', { runId, code });
-    });
-
-    return { runId };
   });
-
-  ipcMain.handle('run:stop', (_evt, runId) => {
-    const child = activeRuns.get(runId);
-    if (!child || !child.pid) return false;
+  handle("run:stop", (id) => manager.stop(id));
+  handle("repo:add", (raw) => {
+    let url;
     try {
-      if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', (err) => send('run:output', { runId, stream: 'stderr', data: `Остановка: ${err.message}\n` }));
-      } else {
-        child.kill('SIGTERM');
-      }
-    } catch (e) {
-      // ignore
+      url = validateRepoUrl(raw);
+    } catch (error) {
+      return { error: error.message };
     }
-    return true;
-  });
-
-  // ---- Repos (GitHub) ----
-
-  function repoLocalName(url, id) {
-    const base = url.replace(/\.git$/, '').split(/[/\\]/).filter(Boolean).pop() || 'repo';
-    return `${base}_${id.slice(0, 8)}`;
-  }
-
-  ipcMain.handle('repo:add', (_evt, url) => {
-    try { url = validateRepoUrl(url); } catch (e) { return { error: e.message }; }
-    ensureDirs();
-    const lib = loadLibrary();
     const id = crypto.randomUUID();
-    const localPath = path.join(reposDir(), repoLocalName(url, id));
-    const runId = crypto.randomUUID();
-
-    const child = spawn('git', ['clone', '--depth', '1', url, localPath], { windowsHide: true });
-    child.on('error', (err) => send('run:output', { runId, stream: 'stderr', data: `Git: ${err.message}\n` }));
-    activeRuns.set(runId, child);
-    send('run:started', { runId, scriptId: null, name: `git clone ${url}` });
-    child.stdout && child.stdout.on('data', (d) => send('run:output', { runId, stream: 'stdout', data: d.toString() }));
-    child.stderr && child.stderr.on('data', (d) => send('run:output', { runId, stream: 'stderr', data: d.toString() }));
-    child.on('close', (code) => {
-      activeRuns.delete(runId);
-      if (code === 0) {
-        const lib2 = loadLibrary();
-        lib2.repos.push({
-          id,
-          name: path.basename(localPath).replace(/_[0-9a-f]{8}$/, ''),
-          url,
-          localPath,
-          addedAt: new Date().toISOString(),
-        });
-        saveLibrary(lib2);
-      }
-      send('run:exit', { runId, code, repoAdded: code === 0 ? id : null });
-    });
-
-    return { runId, repoId: id };
+    const name = new URL(url).pathname
+      .split("/")
+      .filter(Boolean)
+      .pop()
+      .replace(/\.git$/, "");
+    fs.mkdirSync(reposDirectory(), { recursive: true });
+    const localPath = path.join(reposDirectory(), `${name}_${id.slice(0, 8)}`);
+    try {
+      const result = manager.start(
+        "git",
+        ["clone", "--depth", "1", url, localPath],
+        {},
+        { name: `Клонирование ${name}`, repoId: id },
+        () => {
+          const library = store.read();
+          library.repos.push({
+            id,
+            name,
+            url,
+            localPath,
+            addedAt: new Date().toISOString(),
+          });
+          store.write(library);
+          return id;
+        },
+      );
+      return { ...result, repoId: id };
+    } catch (error) {
+      return { error: error.message };
+    }
   });
-
-  ipcMain.handle('repo:update', (_evt, repoId) => {
-    const lib = loadLibrary();
-    const repo = lib.repos.find((r) => r.id === repoId);
-    if (!repo) return { error: 'Репозиторий не найден' };
-
-    const runId = crypto.randomUUID();
-    const child = spawn('git', ['-C', repo.localPath, 'pull'], { windowsHide: true });
-    child.on('error', (err) => send('run:output', { runId, stream: 'stderr', data: `Git: ${err.message}\n` }));
-    activeRuns.set(runId, child);
-    send('run:started', { runId, scriptId: null, name: `git pull (${repo.name})` });
-    child.stdout && child.stdout.on('data', (d) => send('run:output', { runId, stream: 'stdout', data: d.toString() }));
-    child.stderr && child.stderr.on('data', (d) => send('run:output', { runId, stream: 'stderr', data: d.toString() }));
-    child.on('close', (code) => {
-      activeRuns.delete(runId);
-      send('run:exit', { runId, code });
+  handle("repo:update", () => ({
+    error:
+      "Обновление доступно в разделе ScriptTools с проверкой состояния и предпросмотром.",
+  }));
+  handle("tools:catalog", () => gitWorkspace.catalog());
+  handle("tools:jobs", () => gitWorkspace.jobs());
+  handle("tools:initial", () => initialTools);
+  handle("tools:addRoot", async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Папка с Git-репозиториями",
+      properties: ["openDirectory"],
     });
-
-    return { runId };
+    if (result.canceled || !result.filePaths[0]) return null;
+    return gitWorkspace.addRoot(result.filePaths[0]);
   });
-
-  ipcMain.handle('repo:remove', (_evt, repoId, deleteFiles) => {
-    const lib = loadLibrary();
-    const repo = lib.repos.find((r) => r.id === repoId);
+  handle("tools:removeRoot", async (id) => {
+    gitWorkspace.removeRoot(id);
+    return gitWorkspace.catalog();
+  });
+  handle("tools:preview", (id, action) => gitWorkspace.preview(id, action));
+  handle("tools:discard", (id) => {
+    gitWorkspace.discardPlan(id);
+    return true;
+  });
+  handle("tools:diff", (id, file, staged) =>
+    gitWorkspace.diff(id, file, staged),
+  );
+  handle("tools:execute", async (id) => {
+    const plan = gitWorkspace.describePlan(id);
+    const verbs = {
+      fetch: "Проверить обновления",
+      update: "Обновить файлы",
+      push: "Отправить коммиты",
+    };
+    const result = await dialog.showMessageBox(mainWindow, {
+      type: "question",
+      buttons: ["Отмена", verbs[plan.action]],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      title: "ScriptTools — подтверждение операции",
+      message: verbs[plan.action] + ": " + plan.name,
+      detail: `Папка: ${plan.path}\nВетка: ${plan.branch}\nНазначение: ${plan.target}\n${plan.targetBranch || ""}\n${plan.action === "fetch" ? "Локальные файлы не изменяются." : `Коммитов: ${plan.count}; до ${plan.to?.slice(0, 12)}`}`,
+    });
+    if (result.response !== 1) {
+      gitWorkspace.discardPlan(id);
+      return { status: "cancelled" };
+    }
+    return gitWorkspace.execute(id);
+  });
+  handle("repo:remove", async (id, deleteFiles) => {
+    const library = store.read();
+    const repo = library.repos.find((item) => item.id === id);
     if (!repo) return false;
+    if (
+      manager
+        .snapshot()
+        .some(
+          (run) =>
+            run.repoId === id && ["running", "stopping"].includes(run.status),
+        )
+    )
+      throw new Error("Сначала завершите задачи этого репозитория");
     if (deleteFiles && fs.existsSync(repo.localPath)) {
-      const base = fs.realpathSync(reposDir());
+      const base = fs.realpathSync(reposDirectory());
       const target = fs.realpathSync(repo.localPath);
-      if (path.dirname(target) !== base) throw new Error('Удаление разрешено только внутри папки репозиториев приложения.');
+      if (path.dirname(target) !== base)
+        throw new Error(
+          "Можно удалить только папку внутри репозиториев приложения",
+        );
+      await shell.trashItem(target);
     }
-    lib.repos = lib.repos.filter((r) => r.id !== repoId);
-    lib.scripts = lib.scripts.filter((s) => s.repoId !== repoId);
-    saveLibrary(lib);
-    if (deleteFiles && repo.localPath && fs.existsSync(repo.localPath)) {
-      fs.rmSync(repo.localPath, { recursive: true, force: true });
-    }
+    library.repos = library.repos.filter((item) => item.id !== id);
+    library.scripts = library.scripts.filter((item) => item.repoId !== id);
+    store.write(library);
     return true;
   });
-
-  ipcMain.handle('repo:scan', (_evt, repoId) => {
-    const lib = loadLibrary();
-    const repo = lib.repos.find((r) => r.id === repoId);
-    if (!repo) return { error: 'Репозиторий не найден' };
-
-    const results = [];
-    const MAX_FILES = 500;
-    const MAX_DEPTH = 6;
-
-    function walk(dir, depth) {
-      if (depth > MAX_DEPTH || results.length >= MAX_FILES) return;
-      let entries;
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch (e) {
-        return;
-      }
-      for (const ent of entries) {
-        if (results.length >= MAX_FILES) return;
-        if (ent.isDirectory()) {
-          if (SCAN_IGNORE_DIRS.has(ent.name)) continue;
-          walk(path.join(dir, ent.name), depth + 1);
-        } else if (ent.isFile()) {
-          const ext = path.extname(ent.name).toLowerCase();
-          if (SCAN_EXTENSIONS.has(ext)) {
-            const full = path.join(dir, ent.name);
-            results.push({
-              relPath: path.relative(repo.localPath, full),
-              fullPath: full,
-              type: EXT_TYPE[ext],
-            });
-          }
-        }
-      }
-    }
-
-    walk(repo.localPath, 0);
-    return { repo: { id: repo.id, name: repo.name }, files: results };
+  handle("repo:scan", (id) => {
+    const repo = store.read().repos.find((item) => item.id === id);
+    return repo
+      ? { repo: { id: repo.id, name: repo.name }, files: scanFiles(repo) }
+      : { error: "Репозиторий не найден" };
   });
-
-  ipcMain.handle('shell:showInFolder', (_evt, filePath) => {
-    shell.showItemInFolder(filePath);
-    return true;
-  });
-
-  ipcMain.handle('repo:addScanned', (_evt, repoId, files) => {
-    const lib = loadLibrary();
-    const repo = lib.repos.find((r) => r.id === repoId);
-    if (!repo) return [];
-    const now = new Date().toISOString();
+  handle("repo:addScanned", (id, selected) => {
+    const library = store.read();
+    const repo = library.repos.find((item) => item.id === id);
+    if (!repo) throw new Error("Репозиторий не найден");
+    if (!Array.isArray(selected)) throw new Error("Некорректный список файлов");
+    const available = new Map(
+      scanFiles(repo).map((file) => [path.resolve(file.fullPath), file]),
+    );
     const added = [];
-    for (const f of files) {
-      if (lib.scripts.some((s) => path.resolve(s.path).toLowerCase() === path.resolve(f.fullPath).toLowerCase())) continue;
+    for (const selectedFile of selected) {
+      if (typeof selectedFile.fullPath !== "string") continue;
+      const file = available.get(path.resolve(selectedFile.fullPath));
+      if (!file)
+        throw new Error(
+          "Файл не найден при повторном сканировании репозитория",
+        );
+      const canonical = (value) =>
+        process.platform === "win32"
+          ? path.resolve(value).toLowerCase()
+          : path.resolve(value);
+      if (
+        library.scripts.some(
+          (item) => canonical(item.path) === canonical(file.fullPath),
+        )
+      )
+        continue;
       const entry = {
         id: crypto.randomUUID(),
-        name: path.basename(f.fullPath),
-        path: f.fullPath,
-        type: f.type || detectType(f.fullPath),
-        args: '',
-        interpreter: '',
-        cwd: '',
+        name: path.basename(file.fullPath),
+        path: file.fullPath,
+        type: file.type,
+        args: "",
+        interpreter: "",
+        cwd: "",
         category: repo.name,
         favorite: false,
-        repoId: repo.id,
-        createdAt: now,
+        repoId: id,
+        createdAt: new Date().toISOString(),
         lastRunAt: null,
       };
-      lib.scripts.push(entry);
+      library.scripts.push(entry);
       added.push(entry);
     }
-    saveLibrary(lib);
+    store.write(library);
     return added;
   });
+  handle("shell:showInFolder", (file) => {
+    if (typeof file !== "string" || !path.isAbsolute(file))
+      throw new Error("Укажите полный путь");
+    shell.showItemInFolder(file);
+    return true;
+  });
 }
-
 function createWindow() {
-  const win = new BrowserWindow({
-    width: 1200,
-    height: 800,
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 840,
     minWidth: 860,
-    minHeight: 560,
-    backgroundColor: '#0f1115',
+    minHeight: 600,
+    backgroundColor: "#f7f8fa",
+    title: "ScriptLauncher",
+    icon: path.join(__dirname, "assets", "icon.ico"),
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
-  win.setMenuBarVisibility(false);
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  for (const channel of ['library:get','script:add','script:update','script:remove','dialog:pickFile','script:run','run:stop','repo:add','repo:update','repo:remove','repo:scan','shell:showInFolder','repo:addScanned']) ipcMain.removeHandler(channel);
-  registerIpc(win);
+  mainWindow.setMenuBarVisibility(false);
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.on("will-navigate", (event) => event.preventDefault());
+  registerIpc();
+  let closing = false;
+  mainWindow.on("close", async (event) => {
+    if (gitWorkspace?.activeCount) {
+      event.preventDefault();
+      if (!mainWindow.gitPrompt) {
+        mainWindow.gitPrompt = true;
+        await dialog.showMessageBox(mainWindow, {
+          type: "info",
+          message:
+            "Git завершает операцию. Дождитесь результата перед выходом.",
+          buttons: ["Продолжить работу"],
+        });
+        mainWindow.gitPrompt = false;
+      }
+      return;
+    }
+    if (!manager.activeCount || closing) return;
+    event.preventDefault();
+    if (mainWindow.closingPrompt) return;
+    mainWindow.closingPrompt = true;
+    const result = await dialog.showMessageBox(mainWindow, {
+      type: "question",
+      buttons: ["Продолжить работу", "Остановить и закрыть"],
+      defaultId: 0,
+      cancelId: 0,
+      title: "Есть выполняющиеся задачи",
+      message: `Сейчас выполняется задач: ${manager.activeCount}`,
+      detail:
+        "При закрытии процессы будут остановлены. Несохранённые результаты выполняемых скриптов могут быть потеряны.",
+    });
+    mainWindow.closingPrompt = false;
+    if (result.response === 1) {
+      if (await manager.stopAll()) {
+        closing = true;
+        mainWindow.close();
+      } else
+        await dialog.showMessageBox(mainWindow, {
+          type: "error",
+          message:
+            "Не все процессы удалось остановить. Окно осталось открытым.",
+        });
+    }
+  });
+  mainWindow
+    .loadFile(rendererFile)
+    .catch((error) =>
+      dialog.showErrorBox(
+        "Интерфейс не собран",
+        "Выполните npm run build перед запуском.\n" + error.message,
+      ),
+    );
 }
-
 app.whenReady().then(() => {
-  ensureDirs();
+  if (!ownsInstance) return;
+  store = new LibraryStore(app.getPath("userData"));
+  const scriptsRoot = app.isPackaged
+    ? path.resolve(path.dirname(process.execPath), "../../..")
+    : path.resolve(__dirname, "..");
+  const roots = [];
+  if (!profile) {
+    if (
+      fs.existsSync(path.join(scriptsRoot, "ScriptTools")) &&
+      fs.existsSync(path.join(scriptsRoot, "FRONTEND_ROADMAP.md"))
+    )
+      roots.push(scriptsRoot);
+    roots.push(reposDirectory());
+  }
+  gitWorkspace = new GitWorkspace({
+    profile: app.getPath("userData"),
+    initialRoots: roots,
+  });
   createWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  app.on("activate", () => {
+    if (!BrowserWindow.getAllWindows().length) createWindow();
   });
 });
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});
+// OS quit must follow the same confirmation path as closing the window.
+app.on("before-quit", (event) => {
+  if (
+    (manager.activeCount || gitWorkspace?.activeCount) &&
+    mainWindow &&
+    !mainWindow.isDestroyed()
+  ) {
+    event.preventDefault();
+    mainWindow.close();
+  }
+});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+app.on("second-instance", (_event, argv) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  if (argv.includes("--section=git-tools"))
+    mainWindow.webContents.send("tools:open");
 });
